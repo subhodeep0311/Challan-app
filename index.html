@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Challan Log">
+<meta name="theme-color" content="#1A1A18">
+<title>Challan Scanner</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, updateDoc, query, orderBy } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyCmhxhA1711Y5DwFqvnL0FGSj5ZxlIlqeE",
+    authDomain: "rmc-challan-log.firebaseapp.com",
+    projectId: "rmc-challan-log",
+    storageBucket: "rmc-challan-log.firebasestorage.app",
+    messagingSenderId: "982867683333",
+    appId: "1:982867683333:web:d502c9f401d1eafffa546c"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+
+  let entries = [];
+  let currentImageB64 = null;
+
+  const pourInput = document.getElementById("pourName");
+  const pourDate = document.getElementById("pourDate");
+  const pourBadge = document.getElementById("pourBadge");
+  const cameraInput = document.getElementById("cameraInput");
+  const galleryInput = document.getElementById("galleryInput");
+  const previewImg = document.getElementById("previewImg");
+  const previewArea = document.getElementById("previewArea");
+  const scanBtn = document.getElementById("scanBtn");
+  const statusBar = document.getElementById("statusBar");
+  const statusText = document.getElementById("statusText");
+  const fieldsCard = document.getElementById("fieldsCard");
+  const addBtn = document.getElementById("addBtn");
+  const logBody = document.getElementById("logBody");
+  const tmCount = document.getElementById("tmCount");
+  const qtyTotal = document.getElementById("qtyTotal");
+  const exportBtn = document.getElementById("exportBtn");
+  const toast = document.getElementById("toast");
+  const connStatus = document.getElementById("connStatus");
+
+  pourInput.addEventListener("input", () => {
+    pourBadge.textContent = pourInput.value.trim() || "NO POUR SET";
+  });
+
+  const q = query(collection(db, "challans"), orderBy("createdAt", "asc"));
+  onSnapshot(q, (snapshot) => {
+    entries = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+    renderTable();
+    connStatus.textContent = "● LIVE";
+    connStatus.style.color = "#4CAF50";
+  }, () => {
+    connStatus.textContent = "● OFFLINE";
+    connStatus.style.color = "#e74c3c";
+  });
+
+  cameraInput.addEventListener("change", e => { const f = e.target.files[0]; if (f) loadFile(f); });
+  galleryInput.addEventListener("change", e => { const f = e.target.files[0]; if (f) loadFile(f); });
+
+  function loadFile(file) {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        const MAX = 1200;
+        let w = img.width, h = img.height;
+        if (w > MAX) { h = Math.round(h * MAX / w); w = MAX; }
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+        previewImg.src = dataUrl;
+        previewArea.style.display = "block";
+        currentImageB64 = dataUrl.split(",")[1];
+        scanBtn.disabled = false;
+        fieldsCard.style.display = "none";
+      };
+      img.src = e.target.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  const ANTHROPIC_KEY = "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";
+
+  scanBtn.addEventListener("click", async () => {
+    if (!currentImageB64) return;
+    scanBtn.disabled = true;
+    statusBar.style.display = "flex";
+    statusText.textContent = "Reading challan…";
+
+    // Try multiple CORS proxies in sequence
+    const proxies = [
+      (url, opts) => fetch(`https://corsproxy.io/?${encodeURIComponent(url)}`, opts),
+      (url, opts) => fetch(`https://proxy.cors.sh/${url}`, {...opts, headers: {...opts.headers, 'x-cors-api-key': 'temp_' + Date.now()}}),
+      (url, opts) => fetch(url, opts),
+    ];
+
+    const payload = {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": ANTHROPIC_KEY,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true",
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-6",
+        max_tokens: 1000,
+        messages: [{
+          role: "user",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: currentImageB64 } },
+            { type: "text", text: `You are an OCR assistant for RMC (Ready Mix Concrete) delivery challans used on Indian construction sites.
+Extract these fields from the challan image:
+- challan_no
+- vehicle_no
+- quantity (m³, number only)
+- grade (e.g. M25, M30)
+- plant_name
+- datetime
+
+Reply ONLY with a JSON object using these exact keys. Use "N/A" if a field is unclear. No markdown, no explanation.` }
+          ]
+        }]
+      })
+    };
+
+    try {
+      // Direct call with the special browser header Anthropic provides
+      const res = await fetch("https://api.anthropic.com/v1/messages", payload);
+      const data = await res.json();
+      if (data.error) throw new Error(data.error.message);
+      const raw = data.content.map(i => i.text || "").join("");
+      const parsed = JSON.parse(raw.replace(/```json|```/g, "").trim());
+      fillFields(parsed);
+      showToast("✓ Scanned — verify and add");
+    } catch (err) {
+      showToast("Error: " + err.message);
+      fieldsCard.style.display = "block";
+    }
+
+    statusBar.style.display = "none";
+    scanBtn.disabled = false;
+  });
+
+  function fillFields(parsed) {
+    document.getElementById("fChallan").value = parsed.challan_no || "";
+    document.getElementById("fVehicle").value = parsed.vehicle_no || "";
+    document.getElementById("fQty").value = parsed.quantity || "";
+    document.getElementById("fGrade").value = parsed.grade || "";
+    document.getElementById("fPlant").value = parsed.plant_name || "";
+    document.getElementById("fDateTime").value = parsed.datetime || "";
+    fieldsCard.style.display = "block";
+  }
+
+  addBtn.addEventListener("click", async () => {
+    const entry = {
+      pour: pourInput.value.trim() || "—",
+      pourDate: pourDate.value || new Date().toISOString().split("T")[0],
+      challan: document.getElementById("fChallan").value.trim() || "N/A",
+      vehicle: document.getElementById("fVehicle").value.trim() || "N/A",
+      qty: document.getElementById("fQty").value.trim() || "0",
+      grade: document.getElementById("fGrade").value.trim() || "N/A",
+      plant: document.getElementById("fPlant").value.trim() || "N/A",
+      datetime: document.getElementById("fDateTime").value.trim() || "N/A",
+      rejected: "0",
+      createdAt: Date.now(),
+    };
+    try {
+      await addDoc(collection(db, "challans"), entry);
+      fieldsCard.style.display = "none";
+      previewArea.style.display = "none";
+      previewImg.src = "";
+      currentImageB64 = null;
+      scanBtn.disabled = true;
+      cameraInput.value = "";
+      galleryInput.value = "";
+      showToast("✓ TM added — visible to all");
+    } catch (e) {
+      showToast("Error saving: " + e.message);
+    }
+  });
+
+  window.updateRejected = async (id, val) => {
+    try { await updateDoc(doc(db, "challans", id), { rejected: val }); } catch(e) {}
+  };
+
+  window.deleteEntry = async (id) => {
+    if (!confirm("Delete this entry?")) return;
+    try { await deleteDoc(doc(db, "challans", id)); showToast("Entry removed"); } catch(e) {}
+  };
+
+  function renderTable() {
+    if (entries.length === 0) {
+      logBody.innerHTML = `<tr><td colspan="11"><div class="empty-state">🧱<br>No challans logged yet.<br>Scan your first challan above.</div></td></tr>`;
+      tmCount.textContent = "0 TMs";
+      qtyTotal.textContent = "0.00 m³";
+      return;
+    }
+    let cumulative = 0, totalNet = 0;
+    logBody.innerHTML = entries.map((e, i) => {
+      const qty = parseFloat(e.qty) || 0;
+      const rej = parseFloat(e.rejected) || 0;
+      const net = Math.max(0, qty - rej);
+      cumulative += net; totalNet += net;
+      return `<tr>
+        <td style="color:#6B6860">${i+1}</td>
+        <td><strong>${e.challan}</strong></td>
+        <td>${e.vehicle}</td>
+        <td><strong>${e.qty}</strong></td>
+        <td><input class="rej-input" value="${e.rejected||0}" onchange="updateRejected('${e.id}',this.value)"/></td>
+        <td style="color:#D4511E;font-weight:700">${net.toFixed(2)}</td>
+        <td style="color:#2A7A4B;font-weight:700">${cumulative.toFixed(2)}</td>
+        <td>${e.grade}</td>
+        <td style="color:#6B6860;font-size:11px">${e.plant}</td>
+        <td style="color:#6B6860;font-size:11px">${e.datetime}</td>
+        <td><button class="del-btn" onclick="deleteEntry('${e.id}')">✕</button></td>
+      </tr>`;
+    }).join("");
+    tmCount.textContent = entries.length + " TMs";
+    qtyTotal.textContent = totalNet.toFixed(2) + " m³ net";
+  }
+
+  exportBtn.addEventListener("click", () => {
+    if (!entries.length) { showToast("No entries to export"); return; }
+    const groups = {};
+    entries.forEach(e => {
+      const key = `${e.pour}__${e.pourDate}`;
+      if (!groups[key]) groups[key] = { pour: e.pour, pourDate: e.pourDate, entries: [] };
+      groups[key].entries.push(e);
+    });
+    const rows = [];
+    Object.values(groups).forEach(g => {
+      rows.push([`POUR: ${g.pour}`, `DATE: ${g.pourDate}`]);
+      rows.push(["#","Challan No.","Vehicle No.","Qty (m³)","Rejected (m³)","Net Qty (m³)","Cumulative (m³)","Grade","RMC Plant","Date & Time"]);
+      let cum=0,tQ=0,tR=0,tN=0;
+      g.entries.forEach((e,i)=>{
+        const qty=parseFloat(e.qty)||0,rej=parseFloat(e.rejected)||0,net=Math.max(0,qty-rej);
+        cum+=net;tQ+=qty;tR+=rej;tN+=net;
+        rows.push([i+1,e.challan,e.vehicle,qty,rej,parseFloat(net.toFixed(2)),parseFloat(cum.toFixed(2)),e.grade,e.plant,e.datetime]);
+      });
+      rows.push(["","TOTAL",`${g.entries.length} TMs`,parseFloat(tQ.toFixed(2)),parseFloat(tR.toFixed(2)),parseFloat(tN.toFixed(2)),"","","",""]);
+      rows.push([]);
+    });
+    const wb=XLSX.utils.book_new();
+    const ws=XLSX.utils.aoa_to_sheet(rows);
+    ws["!cols"]=[{wch:4},{wch:14},{wch:14},{wch:10},{wch:13},{wch:12},{wch:15},{wch:8},{wch:22},{wch:18}];
+    XLSX.utils.book_append_sheet(wb,ws,"Challan Log");
+    XLSX.writeFile(wb,`RMC_Challan_Log_${new Date().toISOString().split("T")[0]}.xlsx`);
+    showToast("✓ Excel exported");
+  });
+
+  function showToast(msg) {
+    toast.textContent = msg;
+    toast.classList.add("show");
+    setTimeout(() => toast.classList.remove("show"), 3000);
+  }
+</script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  :root{--bg:#F5F4F0;--surface:#fff;--border:#D8D5CC;--text:#1A1A18;--sub:#6B6860;--accent:#D4511E;--accent-light:#FDF0EB;--green:#2A7A4B;--red:#C0392B;--red-light:#FDECEA}
+  body{background:var(--bg);font-family:system-ui,sans-serif;color:var(--text);min-height:100vh}
+  header{background:var(--text);color:#fff;padding:14px 16px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:100}
+  .header-title{font-family:monospace;font-size:15px;font-weight:700;letter-spacing:.02em}
+  .conn-status{font-family:monospace;font-size:11px;color:#4CAF50;margin-top:2px}
+  .pour-badge{background:var(--accent);color:#fff;font-family:monospace;font-size:11px;font-weight:700;padding:4px 10px;border-radius:2px}
+  main{padding:14px;max-width:900px;margin:0 auto}
+  .card{background:var(--surface);border:1.5px solid var(--border);border-radius:4px;overflow:hidden;margin-bottom:14px}
+  .card-label{color:#fff;font-family:monospace;font-size:11px;font-weight:700;letter-spacing:.08em;padding:6px 14px;text-transform:uppercase}
+  .card-body{padding:14px}
+  .session-row{display:flex;align-items:center;gap:10px;background:var(--surface);border:1.5px solid var(--border);border-radius:4px;padding:10px 14px;margin-bottom:14px;flex-wrap:wrap}
+  .session-label{font-family:monospace;font-size:11px;color:var(--sub);text-transform:uppercase;letter-spacing:.06em;white-space:nowrap}
+  .session-input{flex:1;min-width:140px;border:1.5px solid var(--border);border-radius:3px;padding:7px 10px;font-family:monospace;font-size:13px;outline:none;background:var(--bg)}
+  input[type="date"].session-input{min-width:130px;flex:0}
+  .btn-row{display:flex;gap:10px;margin-bottom:12px}
+  .file-label{flex:1;display:flex;align-items:center;justify-content:center;padding:14px 10px;border-radius:3px;font-family:monospace;font-size:14px;font-weight:700;cursor:pointer;text-align:center;user-select:none}
+  .file-label-camera{background:var(--accent);color:#fff}
+  .file-label-gallery{background:var(--bg);color:var(--text);border:1.5px solid var(--border)}
+  #previewArea{display:none;margin-bottom:10px}
+  #previewArea img{width:100%;max-height:220px;object-fit:contain;border:1px solid var(--border);border-radius:2px}
+  .scan-btn{width:100%;padding:13px;background:var(--accent);color:#fff;border:none;border-radius:3px;font-family:monospace;font-size:14px;font-weight:700;cursor:pointer;letter-spacing:.04em}
+  .scan-btn:disabled{background:#ccc;cursor:not-allowed}
+  .status-bar{display:none;align-items:center;gap:10px;padding:10px 14px;background:var(--accent-light);border-top:1px solid var(--border);font-family:monospace;font-size:12px;color:var(--accent)}
+  .spinner{width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite;flex-shrink:0}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .fields-grid{padding:14px;display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .field-label{display:block;font-family:monospace;font-size:10px;color:var(--sub);letter-spacing:.07em;text-transform:uppercase;margin-bottom:4px}
+  .field-input{width:100%;border:1.5px solid var(--border);border-radius:3px;padding:8px 10px;font-family:monospace;font-size:13px;outline:none;background:var(--bg)}
+  .add-btn{margin:0 14px 14px;width:calc(100% - 28px);background:var(--green);color:#fff;border:none;padding:12px;font-family:monospace;font-size:13px;font-weight:700;border-radius:3px;cursor:pointer}
+  .table-header{padding:10px 14px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);flex-wrap:wrap;gap:8px}
+  .table-title{font-family:monospace;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.07em}
+  .pill{font-family:monospace;font-size:11px;padding:3px 8px;border-radius:2px;border:1px solid;font-weight:700}
+  .pill-grey{color:var(--sub);background:var(--bg);border-color:var(--border)}
+  .pill-orange{color:var(--accent);background:var(--accent-light);border-color:#f0c5b0}
+  .export-btn{background:var(--text);color:#fff;border:none;padding:7px 12px;font-family:monospace;font-size:11px;font-weight:700;border-radius:3px;cursor:pointer}
+  table{width:100%;border-collapse:collapse}
+  th{background:var(--bg);font-family:monospace;font-size:10px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--sub);padding:8px;text-align:left;border-bottom:1px solid var(--border);white-space:nowrap}
+  th.col-red{color:var(--red)}
+  th.col-green{color:var(--green)}
+  td{padding:9px 8px;border-bottom:1px solid var(--bg);font-family:monospace;font-size:12px;vertical-align:middle}
+  tr:hover td{background:var(--bg)}
+  .rej-input{width:56px;border:1.5px solid var(--border);border-radius:3px;padding:4px 6px;font-family:monospace;font-size:12px;outline:none;background:var(--red-light);color:var(--red);text-align:center;font-weight:700}
+  .del-btn{background:none;border:1px solid var(--border);color:var(--sub);font-size:12px;width:24px;height:24px;border-radius:3px;cursor:pointer}
+  .del-btn:hover{border-color:var(--red);color:var(--red)}
+  .empty-state{padding:36px 20px;text-align:center;color:var(--sub);font-family:monospace;font-size:12px;line-height:1.7}
+  .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(60px);background:var(--text);color:#fff;font-family:monospace;font-size:12px;padding:10px 18px;border-radius:4px;z-index:999;white-space:nowrap;transition:transform .3s}
+  .toast.show{transform:translateX(-50%) translateY(0)}
+  @media(max-width:480px){.fields-grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <div class="header-title">⬛ CHALLAN SCANNER</div>
+    <div class="conn-status" id="connStatus">● CONNECTING…</div>
+  </div>
+  <div class="pour-badge" id="pourBadge">NO POUR SET</div>
+</header>
+<main>
+  <div class="session-row">
+    <span class="session-label">Pour</span>
+    <input class="session-input" id="pourName" placeholder="e.g. Raft Foundation — Grid A"/>
+    <span class="session-label">Date</span>
+    <input class="session-input" type="date" id="pourDate"/>
+  </div>
+  <div class="card">
+    <div class="card-label" style="background:#D4511E">📷 Scan Challan</div>
+    <div class="card-body">
+      <div class="btn-row">
+        <label class="file-label file-label-camera">📷 Take Photo<input type="file" accept="image/*" capture="environment" id="cameraInput" style="display:none"/></label>
+        <label class="file-label file-label-gallery">🖼 Gallery<input type="file" accept="image/*" id="galleryInput" style="display:none"/></label>
+      </div>
+      <div id="previewArea"><img id="previewImg" src="" alt="Challan"/></div>
+      <button class="scan-btn" id="scanBtn" disabled>SCAN CHALLAN</button>
+    </div>
+    <div class="status-bar" id="statusBar"><div class="spinner"></div><span id="statusText">Reading challan…</span></div>
+  </div>
+  <div class="card" id="fieldsCard" style="display:none;border-color:#2A7A4B">
+    <div class="card-label" style="background:#2A7A4B">✓ Extracted — verify before adding</div>
+    <div class="fields-grid">
+      <div><label class="field-label">Challan No.</label><input class="field-input" id="fChallan"/></div>
+      <div><label class="field-label">Vehicle No.</label><input class="field-input" id="fVehicle"/></div>
+      <div><label class="field-label">Quantity (m³)</label><input class="field-input" id="fQty"/></div>
+      <div><label class="field-label">Grade</label><input class="field-input" id="fGrade"/></div>
+      <div><label class="field-label">RMC Plant</label><input class="field-input" id="fPlant"/></div>
+      <div><label class="field-label">Date & Time</label><input class="field-input" id="fDateTime"/></div>
+    </div>
+    <button class="add-btn" id="addBtn">+ ADD TO LOG</button>
+  </div>
+  <div class="card">
+    <div class="table-header">
+      <span class="table-title">📋 Pour Log</span>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span class="pill pill-grey" id="tmCount">0 TMs</span>
+        <span class="pill pill-orange" id="qtyTotal">0.00 m³</span>
+        <button class="export-btn" id="exportBtn">⬇ Export Excel</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr>
+          <th>#</th><th>Challan</th><th>Vehicle</th><th>Qty</th>
+          <th class="col-red">Rejected</th><th>Net Qty</th>
+          <th class="col-green">Cumulative</th>
+          <th>Grade</th><th>Plant</th><th>Date & Time</th><th></th>
+        </tr></thead>
+        <tbody id="logBody"><tr><td colspan="11"><div class="empty-state">🧱<br>No challans logged yet.</div></td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+<div class="toast" id="toast"></div>
+</body>
+</html>
